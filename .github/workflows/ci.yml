@@ -5,8 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# Un solo despliegue a la vez: evita que dos merges seguidos pisen QA/prod.
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # ───────────── CI: corre en PR y en main ─────────────
   ci:
+    name: ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,3 +36,75 @@ jobs:
         with:
           name: coverage
           path: coverage/
+
+  # Etapas 2 y 4: build + artefacto. Se construye UNA vez y ese mismo artefacto se promueve a QA y prod.
+  build:
+    name: build
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 30
+
+  # ───────────── CD: solo al mergear a main ─────────────
+  # Etapa 5
+  deploy-qa:
+    name: deploy-qa
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: qa
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - run: node scripts/deploy.mjs qa
+
+  # Etapa 6: tests e2e del repo demo-ui-e2e, llamados como workflow reutilizable.
+  e2e:
+    name: e2e
+    needs: deploy-qa
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: Guido-Ortiz/demo-ui-e2e/.github/workflows/playwright.yml@main
+    secrets:
+      USER_NAME: ${{ secrets.USER_NAME }}
+      USER_PASSWORD: ${{ secrets.USER_PASSWORD }}
+
+  # Etapa 7: el environment "production" exige aprobación manual (se configura en GitHub).
+  deploy-prod:
+    name: deploy-prod
+    needs: e2e
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - run: node scripts/deploy.mjs prod
+
+  # Etapa 8: verificación post-deploy. Logs y alertas continuas viven fuera del pipeline.
+  monitor:
+    name: monitor
+    needs: deploy-prod
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/healthcheck.mjs "${{ vars.PROD_HEALTH_URL }}"
+      - name: Resumen
+        run: echo "Release ${{ github.sha }} en prod y saludable" >> "$GITHUB_STEP_SUMMARY"
